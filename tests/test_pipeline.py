@@ -99,8 +99,15 @@ class AcquisitionTests(unittest.TestCase):
                             dst.write(np.full((32, 32), value, dtype="float32"), band)
                             dst.set_band_description(band, ac.BANDS[band - 1])
 
-            with patch.object(mt, "ROOT", root):
-                mt.mosaic("annual", 2025, expected_tiles=12)
+            # Force several output windows even for this tiny fixture.
+            original_merge = mt.merge
+            def small_windows(*args, **kwargs):
+                return original_merge(*args, **{**kwargs, "mem_limit": 0.015})
+
+            with patch.object(mt, "ROOT", root), patch.object(mt, "merge", small_windows):
+                with self.assertLogs(mt.LOG, level="INFO") as logs:
+                    mt.mosaic("annual", 2025, expected_tiles=12)
+            self.assertTrue(any("Mean valid observations: 6.50" in line for line in logs.output))
 
             output = root / "data" / "mosaics" / "annual" / "sentinel2_2025_annual.tif"
             with rasterio.open(output) as ds:
@@ -108,6 +115,11 @@ class AcquisitionTests(unittest.TestCase):
                 self.assertEqual(ds.crs.to_epsg(), 32717)
                 self.assertEqual(ds.read(1)[0, 0], 1)
                 self.assertEqual(ds.read(1)[-1, -1], 12)
+                self.assertEqual(ds.descriptions, tuple(ac.BANDS))
+                self.assertEqual(ds.tags()["source_tiles"], "12")
+                self.assertEqual(ds.nodata, -9999)
+                expected = np.arange(1, 13).reshape(3, 4).repeat(32, 0).repeat(32, 1)
+                np.testing.assert_array_equal(ds.read(7), expected)
 
     def test_invalid_frequency_rejected(self):
         with self.assertRaises(ValueError):

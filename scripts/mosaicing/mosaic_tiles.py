@@ -13,9 +13,9 @@ Legacy quarterly workflow:
 
 import argparse
 import logging
-import math
 import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import rasterio
@@ -96,192 +96,76 @@ def mosaic(frequency, year, period=None, expected_tiles=None):
                 (int(match.group(1)), int(match.group(2)))
             )
 
-        if expected_tiles is not None:
-            if len(coordinates) != expected_tiles:
-                raise ValueError(
-                    f"Expected {expected_tiles} tiles, "
-                    f"found {len(coordinates)}"
-                )
+        if len(coordinates) != len(paths):
+            raise ValueError("Duplicate annual tile coordinates")
+        if expected_tiles is not None and len(paths) != expected_tiles:
+            raise ValueError(f"Expected {expected_tiles} tiles, found {len(paths)}")
 
-        max_row = max(r for r, c in coordinates)
-        max_col = max(c for r, c in coordinates)
+        rows = max(row for row, _ in coordinates) + 1
+        cols = max(col for _, col in coordinates) + 1
+        if len(coordinates) != rows * cols:
+            raise ValueError("Missing spatial tiles in the annual grid")
 
-        expected_coordinates = {
-            (r, c)
-            for r in range(max_row + 1)
-            for c in range(max_col + 1)
-        }
+    # Validate inputs one at a time so a large grid does not exhaust file handles.
+    with rasterio.open(paths[0]) as reference:
+        crs, count, res = reference.crs, reference.count, reference.res
+        descriptions, nodata = reference.descriptions, reference.nodata
+    if frequency == "annual":
+        if crs is None or crs.to_epsg() != 32717:
+            raise ValueError("Expected EPSG:32717")
+        if count != 7 or descriptions != EXPECTED_BANDS:
+            raise ValueError(f"Unexpected annual bands: {descriptions}")
 
-        missing = expected_coordinates - coordinates
+    for path in paths[1:]:
+        with rasterio.open(path) as src:
+            if src.crs != crs or src.res != res:
+                raise ValueError(f"CRS or resolution mismatch: {path}")
+            if (src.count, src.descriptions, src.nodata) != (count, descriptions, nodata):
+                raise ValueError(f"Band count, descriptions or nodata mismatch: {path}")
 
-        if missing:
-            raise ValueError(
-                f"Missing spatial tiles: {sorted(missing)}"
-            )
-
-        if expected_tiles is not None:
-            if len(expected_coordinates) != expected_tiles:
-                raise ValueError(
-                    "Tile grid dimensions do not match "
-                    f"--expected-tiles={expected_tiles}"
-                )
-
-    # --------------------------------------------------
-    # 3. Open and validate rasters
-    # --------------------------------------------------
-
-    sources = [rasterio.open(p) for p in paths]
-
-    try:
-        reference = sources[0]
-
-        for src in sources:
-
-            if src.crs != reference.crs:
-                raise ValueError("CRS mismatch")
-
-            if src.count != reference.count:
-                raise ValueError("Band count mismatch")
-
-            if src.res != reference.res:
-                raise ValueError("Resolution mismatch")
-
-            if src.descriptions != reference.descriptions:
-                raise ValueError("Band descriptions mismatch")
-
-            if src.nodata != reference.nodata:
-                raise ValueError("Nodata mismatch")
-
-        if frequency == "annual":
-
-            if reference.crs.to_epsg() != 32717:
-                raise ValueError("Expected EPSG:32717")
-
-            if reference.count != 7:
-                raise ValueError(
-                    "Annual imagery must contain 7 bands"
-                )
-
-            if reference.descriptions != EXPECTED_BANDS:
-                raise ValueError(
-                    "Unexpected annual band order: "
-                    f"{reference.descriptions}"
-                )
-
-        # --------------------------------------------------
-        # 4. Mosaic tiles
-        # --------------------------------------------------
-
-        LOG.info("Mosaicking %d tiles...", len(sources))
-
-        data, transform = merge(
-            sources,
-            method="first",
-            nodata=NODATA
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output = output_dir / output_name
+    with TemporaryDirectory(dir=output_dir) as staging:
+        temporary = Path(staging) / output.name
+        merge(
+            paths, method="first", nodata=NODATA, dst_path=temporary, mem_limit=64,
+            dst_kwds=dict(driver="GTiff", nodata=NODATA, compress="deflate",
+                          predictor=3, tiled=True, blockxsize=256, blockysize=256),
         )
-
-        # --------------------------------------------------
-        # 5. Save final mosaic
-        # --------------------------------------------------
-
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output = output_dir / output_name
-        temporary = output.with_name(
-            output.stem + ".partial.tif"
-        )
-
-        profile = reference.profile.copy()
-
-        # Source strips or block sizes may be incompatible with tiled GeoTIFFs.
-        # Explicit 256x256 blocks satisfy GDAL's multiple-of-16 requirement.
-        profile.pop("blockxsize", None)
-        profile.pop("blockysize", None)
-        profile.pop("rows_per_strip", None)
-
-        profile.update(
-            height=data.shape[1],
-            width=data.shape[2],
-            transform=transform,
-            count=data.shape[0],
-            compress="deflate",
-            predictor=3,
-            tiled=True,
-            blockxsize=256,
-            blockysize=256,
-            nodata=NODATA
-        )
-
-        with rasterio.open(temporary, "w", **profile) as dst:
-
-            dst.write(data)
-
-            for i, name in enumerate(reference.descriptions, 1):
+        with rasterio.open(temporary, "r+") as dst:
+            for i, name in enumerate(descriptions, 1):
                 dst.set_band_description(i, name)
-
-            dst.update_tags(
-                year=str(year),
-                period=period or "annual",
-                frequency=frequency,
-                source_tiles=len(paths)
-            )
-
+            dst.update_tags(year=str(year), period=period or "annual",
+                            frequency=frequency, source_tiles=len(paths))
+            LOG.info("Mosaic dimensions: %d x %d", dst.width, dst.height)
+            if frequency == "annual" and LOG.isEnabledFor(logging.INFO):
+                log_coverage(dst)
         temporary.replace(output)
+    LOG.info("Saved mosaic: %s", output)
+    return output
 
-        LOG.info("Saved mosaic: %s", output)
-        LOG.info(
-            "Mosaic dimensions: %d x %d",
-            data.shape[2],
-            data.shape[1]
-        )
 
-        # --------------------------------------------------
-        # 6. Report valid observation coverage
-        # --------------------------------------------------
+def log_coverage(dataset):
+    """Accumulate annual observation statistics one output block at a time."""
+    count = zeros = three_or_more = 0
+    total = 0.0
+    maximum = -np.inf
+    for _, window in dataset.block_windows(7):
+        block = dataset.read(7, window=window)
+        valid = block[block != NODATA]
+        if not valid.size:
+            continue
+        count += valid.size
+        zeros += np.count_nonzero(valid == 0)
+        three_or_more += np.count_nonzero(valid >= 3)
+        total += valid.sum(dtype="float64")
+        maximum = np.maximum(maximum, valid.max())
+    if count:
+        LOG.info("Pixels with zero observations: %.2f%%", 100 * zeros / count)
+        LOG.info("Pixels with >=3 observations: %.2f%%", 100 * three_or_more / count)
+        LOG.info("Mean valid observations: %.2f", total / count)
+        LOG.info("Maximum valid observations: %.0f", maximum)
 
-        if frequency == "annual":
-
-            counts = data[6]
-
-            valid_domain = counts != NODATA
-            valid_values = counts[valid_domain]
-
-            if valid_values.size:
-
-                zero_pct = (
-                    np.count_nonzero(valid_values == 0)
-                    / valid_values.size * 100
-                )
-
-                three_pct = (
-                    np.count_nonzero(valid_values >= 3)
-                    / valid_values.size * 100
-                )
-
-                LOG.info(
-                    "Pixels with zero observations: %.2f%%",
-                    zero_pct
-                )
-
-                LOG.info(
-                    "Pixels with >=3 observations: %.2f%%",
-                    three_pct
-                )
-
-                LOG.info(
-                    "Mean valid observations: %.2f",
-                    valid_values.mean()
-                )
-
-                LOG.info(
-                    "Maximum valid observations: %.0f",
-                    valid_values.max()
-                )
-
-        return output
-
-    finally:
-        for src in sources:
-            src.close()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

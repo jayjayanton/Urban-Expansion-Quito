@@ -1,5 +1,5 @@
 numpy
-rasterio
+rasterio>=1.4
 python-dotenv
 sentinelhub
 boto3
